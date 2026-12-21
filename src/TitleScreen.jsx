@@ -1,8 +1,6 @@
 import { useEffect, useRef } from "react";
 import { FONT_TITLE, FONT_UI, THEME as T } from "./theme.js";
-import { NtscFilter } from "./ntsc/index.ts";
-import ntscPreset from "./ntsc/preset.json?raw";
-import { DEV, artUrl } from "./release.js"; // the tape-filter tuning panel (N on the title) is a dev tool
+import { artUrl } from "./release.js";
 
 // Card wall: four rows of card art fill the screen: the top two drift left-to-right together, the bottom two
 // right-to-left. The arts are drawn at random from the card pool each time the title comes up.
@@ -16,26 +14,16 @@ function pickWall(cards) {
 }
 const SECS_PER_TILE = 10; // drift speed, the same for every row whatever its length
 const TILT = 0; // degrees the wall is rotated; -6 gives the slanted look
-const WALL_CONTRAST = 1.35, WALL_SATURATE = 1.35; // the wall is pushed hard on both
-// The wall is painted on a small backbuffer (short side this many pixels) so the tape filter
-// (src/ntsc, settings in src/ntsc/preset.json) works on a tape-sized picture: larger than the 480p it is modelled against, which keeps the blur down.
+const WALL_GRADE = "brightness(1.15) contrast(1.25) saturate(1.15)"; // CSS filter over the whole wall
+// The wall is painted at this resolution (short side, in pixels) and stretched over the screen.
 const BUFFER_SHORT = 720, BUFFER_LONG_MAX = 1440;
-const TILE_PX = 160; // arts are baked once at this size, contrast and saturation included
+const TILE_PX = 160; // arts are baked once at this size
 
-// One art, graded like CSS contrast() then saturate() (canvas filters are not in every browser).
+// One art, scaled down once so every frame draws a small copy.
 function bakeTile(img) {
   const c = document.createElement("canvas");
   c.width = c.height = TILE_PX;
-  const ctx = c.getContext("2d", { willReadFrequently: true });
-  ctx.drawImage(img, 0, 0, TILE_PX, TILE_PX);
-  const px = ctx.getImageData(0, 0, TILE_PX, TILE_PX), d = px.data;
-  const con = v => Math.min(255, Math.max(0, (v - 127.5) * WALL_CONTRAST + 127.5));
-  for (let i = 0; i < d.length; i += 4) {
-    const r = con(d[i]), g = con(d[i + 1]), b = con(d[i + 2]);
-    const l = .213 * r + .715 * g + .072 * b;
-    d[i] = l + (r - l) * WALL_SATURATE; d[i + 1] = l + (g - l) * WALL_SATURATE; d[i + 2] = l + (b - l) * WALL_SATURATE;
-  }
-  ctx.putImageData(px, 0, 0);
+  c.getContext("2d").drawImage(img, 0, 0, TILE_PX, TILE_PX);
   return c;
 }
 
@@ -44,7 +32,7 @@ function paintWall(ctx, w, h, t, wall, tiles) {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = T.black;
   ctx.fillRect(0, 0, w, h);
-  const tile = h / ROW_LENGTHS.length, pad = h * .005;
+  const tile = h / ROW_LENGTHS.length, pad = h * .0025;
   const over = TILT ? tile * 2 : 0; // a tilted wall needs spare tiles past each edge
   if (TILT) { ctx.translate(w / 2, h / 2); ctx.rotate(TILT * Math.PI / 180); ctx.scale(1.12, 1.12); ctx.translate(-w / 2, -h / 2); }
   wall.forEach((arts, r) => {
@@ -103,8 +91,6 @@ function drawLogo(canvas) {
 export default function TitleScreen({ onStart, cards }) {
   const logoRef = useRef(null);
   const wallRef = useRef(null);
-  // Dev only: N opens the tape filter's tuning panel, and the title stays put while it is open.
-  const tuner = useRef(null);
   const rootRef = useRef(null);
   const wall = useRef([]), tiles = useRef({}); // the rows of art picked for this showing, and each art baked
 
@@ -121,63 +107,37 @@ export default function TitleScreen({ onStart, cards }) {
     wall.current.flat().forEach(art => {
       const img = new Image();
       img.onload = () => { tiles.current[art] = bakeTile(img); };
-      img.crossOrigin = "anonymous"; // the wall reads pixels back, and live art comes from another origin
       img.src = artUrl(art);
     });
   }, [cards]);
 
-  // Card wall: painted small, run through the tape filter, and stretched over the screen.
+  // Card wall: painted at a fixed resolution and stretched over the screen.
   useEffect(() => {
-    const display = wallRef.current, dctx = display.getContext("2d");
-    const back = document.createElement("canvas"), bctx = back.getContext("2d", { willReadFrequently: true });
-    let live = true, filter = null, raf = 0;
-
-    // Starts clean; the filter cuts in a beat later, once the wasm is up.
-    NtscFilter.create(ntscPreset).then(async f => {
-      if (!live) return;
-      filter = f;
-      if (DEV) {
-        const { NtscTuner } = await import("./ntsc/tuner.ts");
-        if (live) tuner.current = new NtscTuner(f, JSON.parse(ntscPreset));
-      }
-    }).catch(err => console.error("[ntsc] failed to load, title runs clean:", err));
+    const display = wallRef.current, ctx = display.getContext("2d");
+    let raf = 0;
 
     const frame = ms => {
       const aspect = window.innerWidth / Math.max(1, window.innerHeight);
       const long = Math.min(BUFFER_LONG_MAX, Math.round(BUFFER_SHORT * Math.max(aspect, 1 / aspect)));
       const w = aspect >= 1 ? long : BUFFER_SHORT, h = aspect >= 1 ? BUFFER_SHORT : long;
-      if (back.width !== w || back.height !== h) { back.width = w; back.height = h; }
-      paintWall(bctx, w, h, ms / 1000, wall.current, tiles.current);
-
-      const out = filter?.enabled ? filter.apply(bctx.getImageData(0, 0, w, h)) : back;
-      if (display.width !== out.width || display.height !== out.height) { display.width = out.width; display.height = out.height; }
-      if (out === back) dctx.drawImage(back, 0, 0); else dctx.putImageData(out, 0, 0);
+      if (display.width !== w || display.height !== h) { display.width = w; display.height = h; }
+      paintWall(ctx, w, h, ms / 1000, wall.current, tiles.current);
       raf = requestAnimationFrame(frame);
     };
     raf = requestAnimationFrame(frame);
 
-    return () => {
-      live = false;
-      cancelAnimationFrame(raf);
-      tuner.current?.destroy();
-      tuner.current = null;
-    };
+    return () => cancelAnimationFrame(raf);
   }, []);
 
   useEffect(() => {
-    const start = () => { if (!tuner.current?.visible) onStart(); };
     const onKey = e => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
-      if (DEV && e.code === "KeyN" && tuner.current) {
-        if (!e.repeat && !(e.target instanceof HTMLInputElement)) tuner.current.toggle();
-        return;
-      }
-      if (e.key.length === 1 || e.key === "Enter") start();
+      if (e.key.length === 1 || e.key === "Enter") onStart();
     };
     const el = rootRef.current;
     window.addEventListener("keydown", onKey);
-    el.addEventListener("click", start);
-    return () => { window.removeEventListener("keydown", onKey); el.removeEventListener("click", start); };
+    el.addEventListener("click", onStart);
+    return () => { window.removeEventListener("keydown", onKey); el.removeEventListener("click", onStart); };
   }, [onStart]);
 
   return (
@@ -185,7 +145,7 @@ export default function TitleScreen({ onStart, cards }) {
       position: "fixed", inset: 0, zIndex: 9000, overflow: "hidden", background: T.black, cursor: "pointer",
       display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center"
     }}>
-      <canvas ref={wallRef} style={{ position: "absolute", inset: 0, width: "100%", height: "100%", display: "block" }} />
+      <canvas ref={wallRef} style={{ position: "absolute", inset: 0, width: "100%", height: "100%", display: "block", filter: WALL_GRADE }} />
       {/* Vignette + CRT scanlines */}
       <div style={{
         position: "absolute", inset: 0, pointerEvents: "none",
